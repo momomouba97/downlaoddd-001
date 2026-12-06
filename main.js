@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, clipboard, net, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -96,7 +96,7 @@ async function httpGet(url, opts = {}) {
   controllers.add(ctrl);
   const timer = setTimeout(() => ctrl.abort(), opts.timeout || 25000);
   try {
-    return await fetch(url, {
+    return await net.fetch(url, {
       redirect: 'follow',
       headers: { ...DL_HEADERS, ...(opts.headers || {}) },
       signal: ctrl.signal,
@@ -220,25 +220,41 @@ const DL_HEADERS = {
 
 // accepts a single URL or a list of candidate URLs (tried in order)
 async function downloadTo(urls, dest, onPct) {
-  const list = [].concat(urls).filter(Boolean);
-  let lastErr = null;
+  const list = [...new Set([].concat(urls).filter(Boolean))];
+  const failures = [];
   for (const u of list) {
-    try {
-      await downloadOne(u, dest, onPct);
-      return;
-    } catch (e) {
-      if (cancelled || e.message === 'CANCELLED') throw e;
-      lastErr = e;
+    for (const bare of [false, true]) {
+      try {
+        await downloadOne(u, dest, onPct, bare);
+        return;
+      } catch (e) {
+        if (cancelled || e.message === 'CANCELLED') throw e;
+        let host = u;
+        try {
+          const x = new URL(u);
+          host = x.host + x.pathname.slice(0, 18);
+        } catch (_) {}
+        failures.push(`${host} [${bare ? 'plain' : 'browser'}] → ${e.message}`);
+      }
     }
   }
-  throw lastErr || new Error('HTTP 403');
+  const err = new Error(failures.join(' | ') || 'No URL');
+  try {
+    fs.appendFileSync(
+      path.join(app.getPath('userData'), 'debug.log'),
+      `[${new Date().toISOString()}] ${list.join(' , ')}\n   ${failures.join('\n   ')}\n`
+    );
+  } catch (_) {}
+  throw err;
 }
 
-async function downloadOne(url, dest, onPct) {
+async function downloadOne(url, dest, onPct, bare) {
   const ctrl = new AbortController();
   controllers.add(ctrl);
   try {
-    const res = await fetch(url, { headers: DL_HEADERS, signal: ctrl.signal, redirect: 'follow' });
+    // "bare" = plain GET like the open-source Suno downloaders (no Referer/Origin); marker header is stripped in the session hook
+    const headers = bare ? { 'X-Bare': '1' } : DL_HEADERS;
+    const res = await net.fetch(url, { headers, signal: ctrl.signal, redirect: 'follow' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const total = Number(res.headers.get('content-length')) || 0;
     let got = 0;
@@ -575,6 +591,23 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  // Chromium network stack + browser-like Referer/Origin for Suno hosts (avoids hotlink / bot 403s)
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['https://*.suno.ai/*', 'https://*.suno.com/*'] },
+    (details, cb) => {
+      const h = details.requestHeaders;
+      const bareKey = Object.keys(h).find((k) => k.toLowerCase() === 'x-bare');
+      if (bareKey) {
+        delete h[bareKey];
+        for (const k of Object.keys(h)) if (/^(referer|origin)$/i.test(k)) delete h[k];
+      } else {
+        h['Referer'] = 'https://suno.com/';
+        h['Origin'] = 'https://suno.com';
+      }
+      h['User-Agent'] = UA;
+      cb({ requestHeaders: h });
+    }
+  );
   buildMenu();
   createWindow();
   app.on('activate', () => {

@@ -6,6 +6,8 @@ const { spawn } = require('child_process');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 
+const curl = require('./curl');
+
 let ffmpegPath = null;
 try {
   ffmpegPath = require('ffmpeg-static');
@@ -91,7 +93,24 @@ function metaTag(html, prop) {
   return b ? decodeEntities(b[1]) : '';
 }
 
+// Primary: system curl with Chrome-like headers (passes Cloudflare). Fallback: Chromium net stack.
 async function httpGet(url, opts = {}) {
+  try {
+    const extra = Object.assign({ Accept: '*/*' }, opts.headers || {});
+    const r = await curl.curlText(url, curl.chromeHeaders(extra), Math.ceil((opts.timeout || 25000) / 1000));
+    return {
+      ok: r.status >= 200 && r.status < 300,
+      status: r.status,
+      url: r.url,
+      text: async () => r.body,
+      json: async () => JSON.parse(r.body),
+    };
+  } catch (e) {
+    return httpGetNet(url, opts);
+  }
+}
+
+async function httpGetNet(url, opts = {}) {
   const ctrl = new AbortController();
   controllers.add(ctrl);
   const timer = setTimeout(() => ctrl.abort(), opts.timeout || 25000);
@@ -218,14 +237,86 @@ const DL_HEADERS = {
   'Accept-Language': 'en-US,en;q=0.9',
 };
 
+// Preferred method: system curl (Chrome-like headers, HTTP/2) — same technique as the SunoDown backend
+async function downloadCurl(url, dest, onPct) {
+  const ctrl = { abort: () => {} };
+  controllers.add(ctrl);
+  try {
+    await curl.curlDownload(url, dest, onPct, (kill) => {
+      ctrl.abort = kill;
+    });
+  } catch (e) {
+    if (cancelled) throw new Error('CANCELLED');
+    throw e;
+  } finally {
+    controllers.delete(ctrl);
+  }
+}
+
+// Last resort: download through a hidden Chromium window, exactly like a browser "save file" action
+function browserDownload(url, dest, onPct) {
+  return new Promise((resolve, reject) => {
+    const hidden = new BrowserWindow({ show: false, width: 200, height: 200, webPreferences: { sandbox: true } });
+    const ses = hidden.webContents.session;
+    let finished = false;
+    let currentItem = null;
+    const finish = (err) => {
+      if (finished) return;
+      finished = true;
+      clearInterval(watch);
+      clearTimeout(timer);
+      ses.removeListener('will-download', handler);
+      try {
+        if (!hidden.isDestroyed()) hidden.destroy();
+      } catch (_) {}
+      if (err) {
+        try {
+          fs.unlinkSync(dest);
+        } catch (_) {}
+        reject(err);
+      } else resolve();
+    };
+    const handler = (_event, item) => {
+      const chain = item.getURLChain ? item.getURLChain() : [item.getURL()];
+      if (!chain.includes(url) && item.getURL() !== url) return;
+      currentItem = item;
+      item.setSavePath(dest);
+      item.on('updated', () => {
+        const total = item.getTotalBytes();
+        if (total && onPct) onPct(item.getReceivedBytes() / total);
+      });
+      item.once('done', (_e, state) => {
+        if (state === 'completed') finish();
+        else finish(new Error(cancelled ? 'CANCELLED' : 'browser download ' + state));
+      });
+    };
+    const watch = setInterval(() => {
+      if (cancelled && currentItem) {
+        try {
+          currentItem.cancel();
+        } catch (_) {}
+      } else if (cancelled) finish(new Error('CANCELLED'));
+    }, 300);
+    const timer = setTimeout(() => finish(new Error('browser download timeout')), 180000);
+    ses.on('will-download', handler);
+    try {
+      hidden.webContents.downloadURL(url);
+    } catch (e) {
+      finish(e);
+    }
+  });
+}
+
 // accepts a single URL or a list of candidate URLs (tried in order)
 async function downloadTo(urls, dest, onPct) {
   const list = [...new Set([].concat(urls).filter(Boolean))];
   const failures = [];
   for (const u of list) {
-    for (const bare of [false, true]) {
+    for (const mode of ['curl', 'browser', 'plain', 'chromium']) {
       try {
-        await downloadOne(u, dest, onPct, bare);
+        if (mode === 'curl') await downloadCurl(u, dest, onPct);
+        else if (mode === 'chromium') await browserDownload(u, dest, onPct);
+        else await downloadOne(u, dest, onPct, mode === 'plain');
         return;
       } catch (e) {
         if (cancelled || e.message === 'CANCELLED') throw e;
@@ -234,7 +325,7 @@ async function downloadTo(urls, dest, onPct) {
           const x = new URL(u);
           host = x.host + x.pathname.slice(0, 18);
         } catch (_) {}
-        failures.push(`${host} [${bare ? 'plain' : 'browser'}] → ${e.message}`);
+        failures.push(`${host} [${mode}] → ${e.message}`);
       }
     }
   }
